@@ -1,0 +1,21 @@
+1
+00:00:01,000 --> 00:00:03,500
+Good morning, Doctor.
+
+2
+00:00:04,000 --> 00:00:06,500
+The patient in room three
+is asking for you.
+
+3
+00:00:07,000 --> 00:00:09,500
+Tell him I'll be there in five minutes.
+
+4
+00:00:10,000 --> 00:00:12,500
+Also, your two o'clock
+appointment cancelled.
+
+5
+00:00:13,000 --> 00:00:15,500
+That's fine. I could use the break.

@@ -1,0 +1,9 @@
+.subtitle_translate_work/
+*.pyc
+__pycache__/
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+*.srt.bak
+*.tmp
+.env

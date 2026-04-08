@@ -1,0 +1,21 @@
+﻿1
+00:00:01,000 --> 00:00:03,500
+Hey, have you seen the news today?
+
+2
+00:00:04,000 --> 00:00:06,500
+No, what happened? Is everything okay?
+
+3
+00:00:07,000 --> 00:00:10,000
+They found something incredible
+in the old mine shaft downtown.
+
+4
+00:00:10,500 --> 00:00:13,000
+You're kidding me. What was it?
+
+5
+00:00:13,500 --> 00:00:16,000
+I'll tell you on the way there.
+Come on, let's go!
