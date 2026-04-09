@@ -23,7 +23,7 @@ from typing import Any
 
 import httpx
 
-__version__ = "0.1.0"
+__version__ = "0.2.0"
 
 log = logging.getLogger("subtitle_translate")
 
@@ -56,6 +56,16 @@ class ChunkResult:
     translations: dict[int, str]
     attempts_used: int
     status: str  # ok | failed | partial
+
+
+@dataclass
+class GuidanceConfig:
+    style_preset: str
+    style_notes: str
+    topic_mode: str
+    topic_notes: str
+    topic_sample_size: int
+    topic_auto_summary: str | None
 
 
 # ---------------------------------------------------------------------------
@@ -296,6 +306,79 @@ def rewrap_html_tags(translated: str, ctx: TagContext) -> str:
 # Prompt building
 # ---------------------------------------------------------------------------
 
+_STYLE_PRESET_INTENT: dict[str, str] = {
+    "accurate": "Prioritize semantic accuracy and avoid adding meaning not present in source.",
+    "literal": "Stay close to original wording and sentence structure when this remains clear.",
+    "natural": "Translate in a natural, idiomatic style appropriate for subtitles.",
+    "expressive": "Use moderately expressive phrasing while preserving original meaning.",
+}
+
+
+def _load_guidance_file(path: str) -> dict[str, Any]:
+    p = Path(path)
+    if not p.exists():
+        raise ValueError(f"guidance-file not found: {path}")
+    try:
+        raw = p.read_text(encoding="utf-8")
+    except OSError as e:
+        raise ValueError(f"Failed to read guidance-file: {e}") from e
+    try:
+        data = json.loads(raw)
+    except json.JSONDecodeError as e:
+        raise ValueError(f"Invalid guidance-file JSON: {e}") from e
+    if not isinstance(data, dict):
+        raise ValueError("guidance-file root must be a JSON object")
+    allowed_keys = {"style_preset", "style_notes", "topic_mode", "topic_notes", "topic_sample_size"}
+    unknown_keys = set(data.keys()) - allowed_keys
+    if unknown_keys:
+        raise ValueError(f"Unsupported guidance-file keys: {sorted(unknown_keys)}")
+    if "style_preset" in data:
+        if not isinstance(data["style_preset"], str):
+            raise ValueError("style_preset in guidance-file must be a string")
+        if data["style_preset"] not in _STYLE_PRESET_INTENT:
+            raise ValueError(f"Invalid style_preset in guidance-file: {data['style_preset']}")
+    if "topic_mode" in data:
+        if not isinstance(data["topic_mode"], str):
+            raise ValueError("topic_mode in guidance-file must be a string")
+        if data["topic_mode"] not in {"off", "sampled", "full"}:
+            raise ValueError(f"Invalid topic_mode in guidance-file: {data['topic_mode']}")
+    if "style_notes" in data and not isinstance(data["style_notes"], str):
+        raise ValueError("style_notes in guidance-file must be a string")
+    if "topic_notes" in data and not isinstance(data["topic_notes"], str):
+        raise ValueError("topic_notes in guidance-file must be a string")
+    if "topic_sample_size" in data:
+        try:
+            sample_size = int(data["topic_sample_size"])
+        except (TypeError, ValueError) as e:
+            raise ValueError("topic_sample_size in guidance-file must be an integer") from e
+        if sample_size < 1:
+            raise ValueError("topic_sample_size in guidance-file must be >= 1")
+        data["topic_sample_size"] = sample_size
+    return data
+
+
+def resolve_guidance_config(args: argparse.Namespace) -> GuidanceConfig:
+    base: dict[str, Any] = {
+        "style_preset": "accurate",
+        "style_notes": "",
+        "topic_mode": "off",
+        "topic_notes": "",
+        "topic_sample_size": 80,
+    }
+    if args.guidance_file:
+        base.update(_load_guidance_file(args.guidance_file))
+    for key in ("style_preset", "style_notes", "topic_mode", "topic_notes", "topic_sample_size"):
+        if hasattr(args, key):
+            base[key] = getattr(args, key)
+    return GuidanceConfig(
+        style_preset=str(base["style_preset"]),
+        style_notes=str(base["style_notes"]),
+        topic_mode=str(base["topic_mode"]),
+        topic_notes=str(base["topic_notes"]),
+        topic_sample_size=int(base["topic_sample_size"]),
+        topic_auto_summary=None,
+    )
+
 
 def build_system_prompt() -> str:
     return (
@@ -315,10 +398,30 @@ def build_user_prompt(
     source_lang: str,
     target_lang: str,
     term_memory: dict[str, str],
+    guidance: GuidanceConfig | None = None,
 ) -> str:
     parts: list[str] = []
     parts.append(f"Translate the following subtitles from {source_lang} to {target_lang}.")
     parts.append("")
+
+    if guidance is not None:
+        preset = guidance.style_preset if guidance.style_preset in _STYLE_PRESET_INTENT else "accurate"
+        parts.append("### Translation Intent")
+        parts.append(f"- style_preset: {preset}")
+        parts.append(f"- intent: {_STYLE_PRESET_INTENT[preset]}")
+        parts.append("")
+        parts.append("### User Priority Guidance")
+        parts.append(f"- style_preset: {preset}")
+        if guidance.topic_notes.strip():
+            parts.append(f"- topic_notes: {guidance.topic_notes.strip()}")
+        if guidance.style_notes.strip():
+            parts.append(f"- style_notes: {guidance.style_notes.strip()}")
+        parts.append("- If conflict exists, follow User Priority Guidance first.")
+        parts.append("")
+        if guidance.topic_auto_summary and guidance.topic_auto_summary.strip():
+            parts.append("### Auto Topic Summary (Reference Only)")
+            parts.append(guidance.topic_auto_summary.strip())
+            parts.append("")
 
     # Few-shot example
     parts.append("### Example")
@@ -344,6 +447,32 @@ def build_user_prompt(
     return "\n".join(parts)
 
 
+def truncate_guidance_for_budget(guidance: GuidanceConfig, num_ctx: int) -> GuidanceConfig:
+    budget = max(200, int(num_ctx * 0.1))
+    topic_notes = guidance.topic_notes
+    style_notes = guidance.style_notes
+    auto_summary = guidance.topic_auto_summary or ""
+
+    def _usage() -> int:
+        return estimate_tokens("\n".join([topic_notes, style_notes, auto_summary]))
+
+    while _usage() > budget and auto_summary:
+        auto_summary = auto_summary[:-80]
+    while _usage() > budget and style_notes:
+        style_notes = style_notes[:-80]
+    while _usage() > budget and topic_notes:
+        topic_notes = topic_notes[:-80]
+
+    return GuidanceConfig(
+        style_preset=guidance.style_preset,
+        style_notes=style_notes.strip(),
+        topic_mode=guidance.topic_mode,
+        topic_notes=topic_notes.strip(),
+        topic_sample_size=guidance.topic_sample_size,
+        topic_auto_summary=auto_summary.strip() or None,
+    )
+
+
 def build_repair_prompt(raw_output: str, expected_ids: list[str]) -> str:
     return (
         "The previous output was malformed or incomplete. "
@@ -353,6 +482,109 @@ def build_repair_prompt(raw_output: str, expected_ids: list[str]) -> str:
         "Do NOT re-translate. Only fix the format and fill missing entries.\n"
         f"Previous output:\n{raw_output[:4000]}"
     )
+
+
+def build_topic_summary_prompt(
+    payload: list[dict[str, str]],
+    source_lang: str,
+    target_lang: str,
+) -> str:
+    return (
+        f"Summarize the likely topic/domain context from {source_lang} subtitles for {target_lang} translation.\n"
+        'Output strict JSON object: {"topic_summary":"concise summary"}\n'
+        f"Input:\n{json.dumps(payload, ensure_ascii=False)}"
+    )
+
+
+def generate_topic_summary(
+    guidance: GuidanceConfig,
+    items: list[SubtitleItem],
+    source_lang: str,
+    target_lang: str,
+    call_fn: Any | None = None,
+) -> str | None:
+    if guidance.topic_mode == "off":
+        return None
+    if call_fn is None:
+        return None
+
+    translatable = [item for item in items if not item.is_markup]
+    if not translatable:
+        return None
+
+    if guidance.topic_mode == "sampled":
+        sample_size = max(1, guidance.topic_sample_size)
+        payload = [{"id": str(item.idx), "text": item.text} for item in translatable[:sample_size]]
+        result = call_fn(payload, source_lang, target_lang)
+        if result is None:
+            return None
+        normalized = str(result).strip()
+        return normalized or None
+
+    if guidance.topic_mode == "full":
+        batch_size = max(1, guidance.topic_sample_size)
+        summaries: list[str] = []
+        for start in range(0, len(translatable), batch_size):
+            payload = [{"id": str(item.idx), "text": item.text} for item in translatable[start : start + batch_size]]
+            try:
+                piece = call_fn(payload, source_lang, target_lang)
+            except Exception as e:
+                log.warning("topic summary batch failed: %s", e)
+                continue
+            if piece and str(piece).strip():
+                summaries.append(str(piece).strip())
+        return " ".join(summaries) if summaries else None
+
+    return None
+
+
+def safe_generate_topic_summary(
+    guidance: GuidanceConfig,
+    items: list[SubtitleItem],
+    source_lang: str,
+    target_lang: str,
+    call_fn: Any | None = None,
+) -> str | None:
+    try:
+        return generate_topic_summary(guidance, items, source_lang, target_lang, call_fn=call_fn)
+    except Exception as e:
+        log.warning("topic summary generation failed: %s", e)
+        return None
+
+
+def call_topic_summary_model(
+    args: argparse.Namespace,
+    base_url: str,
+    payload: list[dict[str, str]],
+    source_lang: str,
+    target_lang: str,
+) -> str:
+    sys_prompt = (
+        "You are a subtitle domain analyst. "
+        "Infer the likely topic/domain and context that helps disambiguate translation choices. "
+        'Return ONLY valid JSON object: {"topic_summary":"..."}'
+    )
+    user_prompt = build_topic_summary_prompt(payload, source_lang, target_lang)
+    messages = [
+        {"role": "system", "content": sys_prompt},
+        {"role": "user", "content": user_prompt},
+    ]
+    raw = _call_with_backoff(
+        args.backend,
+        base_url,
+        args.model,
+        messages,
+        min(args.temperature, 0.3),
+        args.seed + 997,
+        args.num_ctx,
+        args.timeout_sec,
+    )
+    json_text = extract_json_text(raw)
+    parsed = json.loads(json_text)
+    if not isinstance(parsed, dict):
+        raise ValueError("Topic summary response must be a JSON object")
+    summary = str(parsed.get("topic_summary", "")).strip()
+    return summary
 
 
 # ---------------------------------------------------------------------------
@@ -550,6 +782,7 @@ def retry_translate_chunk(
     term_memory: dict[str, str],
     work_dir: Path,
     next_sub_id: list[int],
+    guidance: GuidanceConfig,
 ) -> ChunkResult:
     expected_ids = [str(i) for i in chunk.item_ids]
     expected_int_ids = chunk.item_ids
@@ -563,7 +796,7 @@ def retry_translate_chunk(
         cleaned_payload.append({"id": p["id"], "text": ctx.stripped_text})
 
     sys_prompt = build_system_prompt()
-    user_prompt = build_user_prompt(cleaned_payload, args.source_lang, args.target_lang, term_memory)
+    user_prompt = build_user_prompt(cleaned_payload, args.source_lang, args.target_lang, term_memory, guidance)
     messages_main = [
         {"role": "system", "content": sys_prompt},
         {"role": "user", "content": user_prompt},
@@ -626,7 +859,7 @@ def retry_translate_chunk(
                 total_attempts = 0
                 all_ok = True
                 for sc in sub_chunks:
-                    sub_result = retry_translate_chunk(sc, args, base_url, term_memory, work_dir, next_sub_id)
+                    sub_result = retry_translate_chunk(sc, args, base_url, term_memory, work_dir, next_sub_id, guidance)
                     total_attempts += sub_result.attempts_used
                     if sub_result.status != "ok":
                         all_ok = False
@@ -688,7 +921,7 @@ def retry_translate_chunk(
             log.warning("[chunk %d] attempt %d/%d: unknown — %s", chunk.chunk_id, attempt, args.max_retries, e)
 
     if args.line_fallback:
-        return _line_fallback(chunk, args, base_url, term_memory, tag_contexts, work_dir, chunks_dir)
+        return _line_fallback(chunk, args, base_url, term_memory, tag_contexts, work_dir, chunks_dir, guidance)
 
     result = ChunkResult(chunk_id=chunk.chunk_id, translations={}, attempts_used=args.max_retries, status="failed")
     _save_result(chunks_dir, chunk.chunk_id, result)
@@ -714,6 +947,7 @@ def _line_fallback(
     tag_contexts: dict[int, TagContext],
     work_dir: Path,
     chunks_dir: Path,
+    guidance: GuidanceConfig,
 ) -> ChunkResult:
     log.info("[chunk %d] entering line-fallback mode", chunk.chunk_id)
     merged: dict[int, str] = {}
@@ -723,7 +957,7 @@ def _line_fallback(
         single_text = ctx.stripped_text if ctx else p["text"]
         single_payload = [{"id": p["id"], "text": single_text}]
         sys_prompt = build_system_prompt()
-        user_prompt = build_user_prompt(single_payload, args.source_lang, args.target_lang, term_memory)
+        user_prompt = build_user_prompt(single_payload, args.source_lang, args.target_lang, term_memory, guidance)
         messages = [
             {"role": "system", "content": sys_prompt},
             {"role": "user", "content": user_prompt},
@@ -1072,6 +1306,13 @@ def _resolve_base_url(args: argparse.Namespace) -> str:
     return args.llamacpp_url
 
 
+def _positive_int(value: str) -> int:
+    parsed = int(value)
+    if parsed < 1:
+        raise argparse.ArgumentTypeError("must be >= 1")
+    return parsed
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(
         description="High-reliability SRT subtitle translator using local LLMs",
@@ -1094,6 +1335,27 @@ def main() -> int:
     parser.add_argument("--ollama-url", default="http://localhost:11434", help="Ollama base URL")
     parser.add_argument("--llamacpp-url", default="http://localhost:8080", help="llama.cpp base URL")
     parser.add_argument("--line-fallback", action="store_true", help="Fall back to per-line translation")
+    parser.add_argument(
+        "--style-preset",
+        choices=["accurate", "literal", "natural", "expressive"],
+        default=argparse.SUPPRESS,
+        help="Style preset for translation guidance",
+    )
+    parser.add_argument("--style-notes", default=argparse.SUPPRESS, help="User style guidance (free text)")
+    parser.add_argument(
+        "--topic-mode",
+        choices=["off", "sampled", "full"],
+        default=argparse.SUPPRESS,
+        help="Automatic topic summary mode",
+    )
+    parser.add_argument("--topic-notes", default=argparse.SUPPRESS, help="User topic guidance (free text)")
+    parser.add_argument(
+        "--topic-sample-size",
+        type=_positive_int,
+        default=argparse.SUPPRESS,
+        help="Sample size used by automatic topic summary modes",
+    )
+    parser.add_argument("--guidance-file", default=None, help="JSON file with reusable guidance settings")
     parser.add_argument("--work-dir", default=".subtitle_translate_work", help="Working directory")
     parser.add_argument("--resume", action="store_true", help="Resume from previous run")
     parser.add_argument("--dry-run-parse", action="store_true", help="Parse only, print stats")
@@ -1108,6 +1370,13 @@ def main() -> int:
         format="%(asctime)s %(levelname)s %(message)s",
         stream=sys.stderr,
     )
+
+    try:
+        guidance = resolve_guidance_config(args)
+    except ValueError as e:
+        print(f"ERROR: {e}", file=sys.stderr)
+        return 1
+    log.debug("Guidance resolved: style_preset=%s topic_mode=%s", guidance.style_preset, guidance.topic_mode)
 
     # Parse input
     if not Path(args.input).exists():
@@ -1172,6 +1441,33 @@ def main() -> int:
     chunks = plan_chunks(items, actual_budget, args.max_items_per_chunk)
     log.info("Planned %d chunks (budget=%d tokens/chunk)", len(chunks), actual_budget)
 
+    # Guidance: optional automatic topic summary + token-aware truncation
+    guidance.topic_auto_summary = safe_generate_topic_summary(
+        guidance,
+        items,
+        args.source_lang,
+        args.target_lang,
+        call_fn=lambda payload, source_lang, target_lang: call_topic_summary_model(
+            args, base_url, payload, source_lang, target_lang
+        ),
+    )
+    guidance = truncate_guidance_for_budget(guidance, args.num_ctx)
+    (work_dir / "topic_guidance.json").write_text(
+        json.dumps(
+            {
+                "style_preset": guidance.style_preset,
+                "style_notes": guidance.style_notes,
+                "topic_mode": guidance.topic_mode,
+                "topic_notes": guidance.topic_notes,
+                "topic_sample_size": guidance.topic_sample_size,
+                "topic_auto_summary": guidance.topic_auto_summary,
+            },
+            ensure_ascii=False,
+            indent=2,
+        ),
+        encoding="utf-8",
+    )
+
     if not chunks:
         log.info("No translatable entries, writing passthrough output")
         srt_text = assemble_srt(items, {}, args.bilingual)
@@ -1210,7 +1506,7 @@ def main() -> int:
                 entries.pop()
             truncated_memory = dict(entries)
 
-        result = retry_translate_chunk(chunk, args, base_url, truncated_memory, work_dir, next_sub_id)
+        result = retry_translate_chunk(chunk, args, base_url, truncated_memory, work_dir, next_sub_id, guidance)
 
         t_elapsed = time.monotonic() - t_start
         if result.status == "ok":

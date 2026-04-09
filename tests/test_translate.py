@@ -329,6 +329,272 @@ class TestPromptBuilding:
         assert "fix" in prompt.lower() or "Fix" in prompt
 
 
+class TestGuidancePrompt:
+    def test_build_user_prompt_includes_style_preset_section(self) -> None:
+        guidance = st.GuidanceConfig(
+            style_preset="natural",
+            style_notes="",
+            topic_mode="off",
+            topic_notes="",
+            topic_sample_size=80,
+            topic_auto_summary=None,
+        )
+        payload = [{"id": "1", "text": "Hello"}]
+        prompt = st.build_user_prompt(payload, "auto", "zh-CN", {}, guidance)
+        assert "### Translation Intent" in prompt
+        assert "- style_preset: natural" in prompt
+        assert "natural, idiomatic style" in prompt
+
+    def test_build_user_prompt_falls_back_to_accurate_preset(self) -> None:
+        guidance = st.GuidanceConfig(
+            style_preset="unknown",
+            style_notes="",
+            topic_mode="off",
+            topic_notes="",
+            topic_sample_size=80,
+            topic_auto_summary=None,
+        )
+        prompt = st.build_user_prompt([{"id": "1", "text": "Hello"}], "auto", "zh-CN", {}, guidance)
+        assert "### Translation Intent" in prompt
+        assert "- style_preset: accurate" in prompt
+        assert "semantic accuracy" in prompt
+
+    @pytest.mark.parametrize(
+        ("preset", "expected_phrase"),
+        [
+            ("accurate", "semantic accuracy"),
+            ("literal", "Stay close to original wording"),
+            ("expressive", "moderately expressive phrasing"),
+        ],
+    )
+    def test_build_user_prompt_supports_all_style_presets(self, preset: str, expected_phrase: str) -> None:
+        guidance = st.GuidanceConfig(
+            style_preset=preset,
+            style_notes="",
+            topic_mode="off",
+            topic_notes="",
+            topic_sample_size=80,
+            topic_auto_summary=None,
+        )
+        prompt = st.build_user_prompt([{"id": "1", "text": "Hello"}], "auto", "zh-CN", {}, guidance)
+        assert f"- style_preset: {preset}" in prompt
+        assert expected_phrase in prompt
+
+
+class TestGuidanceConfigMerge:
+    def test_cli_overrides_guidance_file_values(self, tmp_path: Path) -> None:
+        cfg = tmp_path / "guidance.json"
+        cfg.write_text(
+            json.dumps(
+                {
+                    "style_preset": "literal",
+                    "style_notes": "file note",
+                    "topic_mode": "sampled",
+                    "topic_notes": "file topic",
+                    "topic_sample_size": 30,
+                }
+            ),
+            encoding="utf-8",
+        )
+        args = st.argparse.Namespace(
+            style_preset="natural",
+            style_notes="cli note",
+            topic_mode="full",
+            topic_notes="cli topic",
+            topic_sample_size=80,
+            guidance_file=str(cfg),
+        )
+        guidance = st.resolve_guidance_config(args)
+        assert guidance.style_preset == "natural"
+        assert guidance.style_notes == "cli note"
+        assert guidance.topic_mode == "full"
+        assert guidance.topic_notes == "cli topic"
+        assert guidance.topic_sample_size == 80
+
+    def test_resolve_guidance_raises_for_invalid_json(self, tmp_path: Path) -> None:
+        cfg = tmp_path / "bad.json"
+        cfg.write_text("{invalid json", encoding="utf-8")
+        args = st.argparse.Namespace(
+            style_preset="accurate",
+            style_notes="",
+            topic_mode="off",
+            topic_notes="",
+            topic_sample_size=80,
+            guidance_file=str(cfg),
+        )
+        with pytest.raises(ValueError, match="Invalid guidance-file JSON"):
+            st.resolve_guidance_config(args)
+
+    def test_resolve_guidance_raises_for_invalid_style_preset_type(self, tmp_path: Path) -> None:
+        cfg = tmp_path / "bad_type.json"
+        cfg.write_text(json.dumps({"style_preset": ["natural"]}), encoding="utf-8")
+        args = st.argparse.Namespace(guidance_file=str(cfg))
+        with pytest.raises(ValueError, match="style_preset in guidance-file must be a string"):
+            st.resolve_guidance_config(args)
+
+    def test_guidance_file_overrides_defaults_when_cli_not_explicit(self, tmp_path: Path) -> None:
+        cfg = tmp_path / "guidance.json"
+        cfg.write_text(
+            json.dumps(
+                {
+                    "style_preset": "literal",
+                    "style_notes": "file note",
+                    "topic_mode": "sampled",
+                    "topic_notes": "file topic",
+                    "topic_sample_size": 30,
+                }
+            ),
+            encoding="utf-8",
+        )
+        args = st.argparse.Namespace(guidance_file=str(cfg))
+        guidance = st.resolve_guidance_config(args)
+        assert guidance.style_preset == "literal"
+        assert guidance.style_notes == "file note"
+        assert guidance.topic_mode == "sampled"
+        assert guidance.topic_notes == "file topic"
+        assert guidance.topic_sample_size == 30
+
+
+class TestTopicSummaryModes:
+    def test_topic_mode_off_returns_none(self, fixtures_dir: Path) -> None:
+        items = st.normalize_srt_items(st.parse_srt(str(fixtures_dir / "short_normal.srt")))
+        guidance = st.GuidanceConfig("accurate", "", "off", "", 80, None)
+        out = st.generate_topic_summary(guidance, items, "auto", "zh-CN")
+        assert out is None
+
+    def test_topic_mode_sampled_uses_limited_payload(self, fixtures_dir: Path) -> None:
+        items = st.normalize_srt_items(st.parse_srt(str(fixtures_dir / "short_normal.srt")))
+        guidance = st.GuidanceConfig("accurate", "", "sampled", "", 2, None)
+        seen_payload_sizes: list[int] = []
+
+        def fake_call(payload: list[dict[str, str]], source_lang: str, target_lang: str) -> str:
+            seen_payload_sizes.append(len(payload))
+            return "sample summary"
+
+        out = st.generate_topic_summary(guidance, items, "auto", "zh-CN", call_fn=fake_call)
+        assert out == "sample summary"
+        assert seen_payload_sizes == [2]
+
+    def test_topic_mode_full_aggregates_batches(self, fixtures_dir: Path) -> None:
+        items = st.normalize_srt_items(st.parse_srt(str(fixtures_dir / "short_normal.srt")))
+        guidance = st.GuidanceConfig("accurate", "", "full", "", 2, None)
+
+        def fake_call(payload: list[dict[str, str]], source_lang: str, target_lang: str) -> str:
+            return f"batch-{len(payload)}"
+
+        out = st.generate_topic_summary(guidance, items, "auto", "zh-CN", call_fn=fake_call)
+        assert out == "batch-2 batch-2 batch-1"
+
+    def test_topic_mode_sampled_blank_summary_returns_none(self, fixtures_dir: Path) -> None:
+        items = st.normalize_srt_items(st.parse_srt(str(fixtures_dir / "short_normal.srt")))
+        guidance = st.GuidanceConfig("accurate", "", "sampled", "", 2, None)
+
+        def fake_call(payload: list[dict[str, str]], source_lang: str, target_lang: str) -> str:
+            return "   "
+
+        out = st.generate_topic_summary(guidance, items, "auto", "zh-CN", call_fn=fake_call)
+        assert out is None
+
+    def test_topic_mode_full_continues_on_batch_failure(self, fixtures_dir: Path) -> None:
+        items = st.normalize_srt_items(st.parse_srt(str(fixtures_dir / "medium_normal.srt")))
+        guidance = st.GuidanceConfig("accurate", "", "full", "", 20, None)
+        batch_count = {"n": 0}
+
+        def fake_call(payload: list[dict[str, str]], source_lang: str, target_lang: str) -> str:
+            batch_count["n"] += 1
+            if batch_count["n"] == 2:
+                raise RuntimeError("batch failure")
+            return f"ok-{batch_count['n']}"
+
+        out = st.generate_topic_summary(guidance, items, "auto", "zh-CN", call_fn=fake_call)
+        assert out == "ok-1 ok-3"
+
+    def test_safe_generate_topic_summary_returns_none_on_error(self, fixtures_dir: Path) -> None:
+        items = st.normalize_srt_items(st.parse_srt(str(fixtures_dir / "short_normal.srt")))
+        guidance = st.GuidanceConfig("accurate", "", "sampled", "", 2, None)
+
+        def boom(payload: list[dict[str, str]], source_lang: str, target_lang: str) -> str:
+            raise RuntimeError("summary failed")
+
+        out = st.safe_generate_topic_summary(guidance, items, "auto", "zh-CN", boom)
+        assert out is None
+
+
+class TestTopicSummaryModelCall:
+    def _args(self, **overrides: object) -> object:
+        import argparse
+
+        base = {
+            "backend": "ollama",
+            "model": "test",
+            "temperature": 0.1,
+            "seed": 42,
+            "num_ctx": 4096,
+            "timeout_sec": 30,
+        }
+        base.update(overrides)
+        return argparse.Namespace(**base)
+
+    def test_call_topic_summary_model_parses_json_object(self) -> None:
+        content = '{"topic_summary":"Technology keynote with product launch context."}'
+        transport = httpx.MockTransport(lambda req: make_ollama_response(content))
+        payload = [{"id": "1", "text": "Welcome to our annual event."}]
+        with _patch_client(transport):
+            summary = st.call_topic_summary_model(
+                self._args(),
+                "http://localhost:11434",
+                payload,
+                "auto",
+                "zh-CN",
+            )
+        assert "Technology keynote" in summary
+
+    def test_call_topic_summary_model_rejects_non_object(self) -> None:
+        content = '["not-an-object"]'
+        transport = httpx.MockTransport(lambda req: make_ollama_response(content))
+        payload = [{"id": "1", "text": "Welcome to our annual event."}]
+        with _patch_client(transport), pytest.raises(ValueError, match="JSON object"):
+            st.call_topic_summary_model(
+                self._args(),
+                "http://localhost:11434",
+                payload,
+                "auto",
+                "zh-CN",
+            )
+
+
+class TestGuidancePriorityAndBudget:
+    def test_prompt_contains_user_priority_rule(self) -> None:
+        guidance = st.GuidanceConfig(
+            style_preset="accurate",
+            style_notes="prefer concise words",
+            topic_mode="sampled",
+            topic_notes="This is a conference keynote",
+            topic_sample_size=80,
+            topic_auto_summary="Likely an investor presentation.",
+        )
+        prompt = st.build_user_prompt([{"id": "1", "text": "Hello"}], "auto", "zh-CN", {}, guidance)
+        assert "### User Priority Guidance" in prompt
+        assert "If conflict exists, follow User Priority Guidance first." in prompt
+        assert "### Auto Topic Summary (Reference Only)" in prompt
+
+    def test_truncate_guidance_prefers_dropping_auto_summary_first(self) -> None:
+        guidance = st.GuidanceConfig(
+            style_preset="accurate",
+            style_notes="style note",
+            topic_mode="sampled",
+            topic_notes="topic note",
+            topic_sample_size=80,
+            topic_auto_summary="x" * 2000,
+        )
+        trimmed = st.truncate_guidance_for_budget(guidance, num_ctx=400)
+        assert trimmed.topic_notes == "topic note"
+        assert trimmed.style_notes == "style note"
+        assert trimmed.topic_auto_summary in (None, "") or len(trimmed.topic_auto_summary) < len(
+            guidance.topic_auto_summary
+        )
+
+
 # ===================================================================
 # SRT assembly & integrity
 # ===================================================================
@@ -501,6 +767,16 @@ class TestRetryPipeline:
         defaults.update(overrides)
         return argparse.Namespace(**defaults)
 
+    def _guidance(self) -> st.GuidanceConfig:
+        return st.GuidanceConfig(
+            style_preset="accurate",
+            style_notes="",
+            topic_mode="off",
+            topic_notes="",
+            topic_sample_size=80,
+            topic_auto_summary=None,
+        )
+
     def test_success_first_try(self, tmp_path: Path) -> None:
         payload = [{"id": "1", "text": "Hello"}, {"id": "2", "text": "World"}]
         chunk = st.ChunkTask(chunk_id=0, item_ids=[1, 2], payload=payload, estimated_tokens=50)
@@ -515,6 +791,7 @@ class TestRetryPipeline:
                 {},
                 tmp_path,
                 [100],
+                self._guidance(),
             )
         assert result.status == "ok"
         assert result.attempts_used == 1
@@ -543,6 +820,7 @@ class TestRetryPipeline:
                 {},
                 tmp_path,
                 [100],
+                self._guidance(),
             )
         assert result.status == "ok"
         assert result.attempts_used == 2
@@ -570,6 +848,7 @@ class TestRetryPipeline:
                 {},
                 tmp_path,
                 [100],
+                self._guidance(),
             )
         assert result.status == "ok"
         assert result.attempts_used >= 2
@@ -588,6 +867,7 @@ class TestRetryPipeline:
                 {},
                 tmp_path,
                 [100],
+                self._guidance(),
             )
         assert result.status == "failed"
 
@@ -616,6 +896,7 @@ class TestRetryPipeline:
                 {},
                 tmp_path,
                 [100],
+                self._guidance(),
             )
         assert result.status == "ok"
         assert 1 in result.translations
@@ -666,3 +947,153 @@ class TestCli:
         ):
             code = st.main()
         assert code == 1
+
+    def test_invalid_guidance_file_path(self, fixtures_dir: Path, capsys: pytest.CaptureFixture[str]) -> None:
+        with patch(
+            "sys.argv",
+            [
+                "subtitle_translate.py",
+                "--input",
+                str(fixtures_dir / "short_normal.srt"),
+                "--output",
+                "/dev/null",
+                "--backend",
+                "ollama",
+                "--model",
+                "test",
+                "--guidance-file",
+                str(fixtures_dir / "missing_guidance.json"),
+                "--dry-run-parse",
+            ],
+        ):
+            code = st.main()
+        assert code == 1
+        captured = capsys.readouterr()
+        assert "guidance-file not found" in captured.err
+
+    def test_invalid_topic_sample_size_rejected(self, fixtures_dir: Path) -> None:
+        with patch(
+            "sys.argv",
+            [
+                "subtitle_translate.py",
+                "--input",
+                str(fixtures_dir / "short_normal.srt"),
+                "--output",
+                "/dev/null",
+                "--backend",
+                "ollama",
+                "--model",
+                "test",
+                "--topic-sample-size",
+                "0",
+                "--dry-run-parse",
+            ],
+        ):
+            with pytest.raises(SystemExit):
+                st.main()
+
+    def test_main_writes_topic_guidance_artifact(
+        self,
+        fixtures_dir: Path,
+        tmp_path: Path,
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        out_path = tmp_path / "out.srt"
+        work_dir = tmp_path / "work"
+
+        monkeypatch.setattr(st, "check_server_health", lambda backend, base_url, timeout: None)
+        monkeypatch.setattr(
+            st,
+            "call_topic_summary_model",
+            lambda args, base_url, payload, source_lang, target_lang: "Auto summary context",
+        )
+
+        def fake_retry_translate_chunk(
+            chunk: st.ChunkTask,
+            args: object,
+            base_url: str,
+            term_memory: dict[str, str],
+            work_dir: Path,
+            next_sub_id: list[int],
+            guidance: st.GuidanceConfig,
+        ) -> st.ChunkResult:
+            translations = {int(p["id"]): f"T-{p['id']}" for p in chunk.payload}
+            return st.ChunkResult(
+                chunk_id=chunk.chunk_id,
+                translations=translations,
+                attempts_used=1,
+                status="ok",
+            )
+
+        monkeypatch.setattr(st, "retry_translate_chunk", fake_retry_translate_chunk)
+
+        with patch(
+            "sys.argv",
+            [
+                "subtitle_translate.py",
+                "--input",
+                str(fixtures_dir / "short_normal.srt"),
+                "--output",
+                str(out_path),
+                "--backend",
+                "ollama",
+                "--model",
+                "test",
+                "--work-dir",
+                str(work_dir),
+                "--style-preset",
+                "natural",
+                "--style-notes",
+                "prefer colloquial subtitles",
+                "--topic-mode",
+                "sampled",
+                "--topic-notes",
+                "This is a product keynote",
+            ],
+        ):
+            code = st.main()
+
+        assert code == 0
+        guidance_artifact = work_dir / "topic_guidance.json"
+        assert guidance_artifact.exists()
+        data = json.loads(guidance_artifact.read_text(encoding="utf-8"))
+        assert data["style_preset"] == "natural"
+        assert data["topic_mode"] == "sampled"
+        assert data["topic_notes"] == "This is a product keynote"
+        assert data["topic_auto_summary"] == "Auto summary context"
+
+    def test_main_writes_guidance_artifact_when_no_translatable_entries(
+        self,
+        tmp_path: Path,
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        inp = tmp_path / "markup_only.srt"
+        inp.write_text(
+            "1\n00:00:01,000 --> 00:00:02,000\n[music]\n\n2\n00:00:03,000 --> 00:00:04,000\n(applause)\n",
+            encoding="utf-8",
+        )
+        out_path = tmp_path / "out.srt"
+        work_dir = tmp_path / "work"
+        monkeypatch.setattr(st, "check_server_health", lambda backend, base_url, timeout: None)
+
+        with patch(
+            "sys.argv",
+            [
+                "subtitle_translate.py",
+                "--input",
+                str(inp),
+                "--output",
+                str(out_path),
+                "--backend",
+                "ollama",
+                "--model",
+                "test",
+                "--work-dir",
+                str(work_dir),
+            ],
+        ):
+            code = st.main()
+
+        assert code == 0
+        guidance_artifact = work_dir / "topic_guidance.json"
+        assert guidance_artifact.exists()

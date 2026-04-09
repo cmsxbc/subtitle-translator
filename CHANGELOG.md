@@ -5,6 +5,16 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/),
 and this project adheres to [Semantic Versioning](https://semver.org/).
 
+## [0.2.0] - 2026-04-09
+
+### Added
+- Translation guidance system with style presets and free-text style notes.
+- Topic guidance via manual user notes and optional automatic topic summary (`off|sampled|full`).
+- User-priority prompt semantics: user guidance overrides auto summary in ambiguity cases.
+- Reusable `--guidance-file` JSON input for advanced batch workflows.
+- Guidance token-budget truncation and persisted `topic_guidance.json` artifact in work directory.
+- Additional tests for guidance merge precedence, topic summary modes, budget truncation, and CLI wiring.
+
 ## [0.1.0] - 2026-04-08
 
 ### Added

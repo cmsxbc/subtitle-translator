@@ -7,3 +7,4 @@ __pycache__/
 *.srt.bak
 *.tmp
 .env
+.worktrees/

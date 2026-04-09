@@ -1,6 +1,6 @@
 # subtitle-translator
 
-**v0.1.0** — High-reliability SRT subtitle translator using local LLMs.
+**v0.2.0** — High-reliability SRT subtitle translator using local LLMs.
 
 A single-file Python script that translates `.srt` subtitle files via locally deployed LLMs (Ollama or llama.cpp), with strong structural guarantees: the model only translates text, never touches timestamps or sequence numbers, and every output is validated before writing.
 
@@ -28,6 +28,9 @@ No `pip install`, no `requirements.txt` — `uv` reads inline dependencies and h
 - **Term memory**: Maintains a glossary across chunks for consistent proper noun translation.
 - **Resume support**: Crash-safe with `--resume` — completed chunks are skipped on re-run.
 - **Bilingual output**: `--bilingual` flag for side-by-side original + translated subtitles.
+- **Translation guidance**: User-controlled topic/style guidance with user-first conflict resolution.
+- **Auto topic summary**: Optional `off|sampled|full` topic inference to reduce ambiguity.
+- **Reusable guidance config**: `--guidance-file` JSON for batch reuse by advanced users.
 - **Lenient input parsing**: Handles BOM, dot-timestamps, missing newlines, non-sequential indices.
 - **Full final integrity check**: Verifies that output idx/timecodes match input exactly.
 
@@ -59,12 +62,62 @@ No `pip install`, no `requirements.txt` — `uv` reads inline dependencies and h
 | `--ollama-url` | `http://localhost:11434` | Ollama base URL |
 | `--llamacpp-url` | `http://localhost:8080` | llama.cpp base URL |
 | `--line-fallback` | off | Fall back to per-line translation on chunk failure |
+| `--style-preset` | `accurate` | Style preset: `accurate|literal|natural|expressive` |
+| `--style-notes` | — | Free-text style requirements from user |
+| `--topic-mode` | `off` | Auto topic summary mode: `off|sampled|full` |
+| `--topic-notes` | — | User-specified topic/domain hints |
+| `--topic-sample-size` | `80` | Sample size used by topic summary modes |
+| `--guidance-file` | — | JSON file with reusable guidance defaults |
 | `--work-dir` | `.subtitle_translate_work` | Working directory for artifacts |
 | `--resume` | off | Resume from previous run |
 | `--dry-run-parse` | off | Parse only, print stats |
 | `--bilingual` | off | Output bilingual subtitles |
 | `--cleanup-on-success` | off | Remove work directory after success |
 | `--verbose` | off | Debug-level logging |
+
+## Guidance Usage
+
+### Basic (CLI-only)
+
+```bash
+uv run subtitle_translate.py \
+  --input talk.srt \
+  --output talk_zh.srt \
+  --backend ollama \
+  --model qwen2.5:7b \
+  --style-preset natural \
+  --style-notes "Prefer concise, colloquial subtitle phrasing." \
+  --topic-mode sampled \
+  --topic-notes "This is a product keynote presentation."
+```
+
+### Advanced (Reusable Guidance File)
+
+Create a JSON file (for example `guidance.json`):
+
+```json
+{
+  "style_preset": "literal",
+  "style_notes": "Stay close to source sentence order.",
+  "topic_mode": "sampled",
+  "topic_notes": "This subtitle set is from a technical panel discussion.",
+  "topic_sample_size": 120
+}
+```
+
+Then run:
+
+```bash
+uv run subtitle_translate.py \
+  --input episode.srt \
+  --output episode_zh.srt \
+  --backend llamacpp \
+  --model test \
+  --guidance-file guidance.json
+```
+
+Conflict priority is always: explicit CLI args > `--guidance-file` > defaults.  
+Within prompts, user guidance always overrides auto topic summary.
 
 ## Test Environment
 
@@ -114,9 +167,8 @@ LICENSE                      # MIT
 | Code | Meaning |
 |------|---------|
 | 0 | Success |
-| 1 | Parameter error, bad input file, or server unreachable |
-| 2 | Translation reliability failure (chunks failed after retries) |
-| 3 | Runtime exception |
+| 1 | Runtime preflight error after argument parsing (e.g. bad input file, server unreachable, invalid guidance file) |
+| 2 | Argument parsing failure (argparse usage error) **or** translation reliability failure (chunks failed after retries) |
 
 ## License
 
