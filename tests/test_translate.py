@@ -546,6 +546,7 @@ class TestTopicSummaryModelCall:
             "seed": 42,
             "num_ctx": 4096,
             "timeout_sec": 30,
+            "think_mode": "backend-default",
         }
         base.update(overrides)
         return argparse.Namespace(**base)
@@ -708,6 +709,28 @@ class TestMockOllamaIntegration:
         parsed = st.parse_model_json(extracted, ["1"])
         assert parsed[1] == "你好"
 
+    def test_call_ollama_sets_think_option(self) -> None:
+        content = '{"translations":[{"id":"1","text":"你好"}]}'
+
+        def handler(req: httpx.Request) -> httpx.Response:
+            body = json.loads(req.content)
+            assert body["think"] is False
+            return make_ollama_response(content)
+
+        transport = httpx.MockTransport(handler)
+        with _patch_client(transport):
+            result = st.call_ollama(
+                "http://localhost:11434",
+                "test",
+                [{"role": "user", "content": "hi"}],
+                0.1,
+                42,
+                4096,
+                30,
+                think_mode="off",
+            )
+        assert "你好" in result
+
 
 # ===================================================================
 # Mock integration: llama.cpp backend
@@ -778,6 +801,7 @@ class TestRetryPipeline:
             "max_retries": 4,
             "line_fallback": False,
             "chunk_token_budget": 5000,
+            "think_mode": "backend-default",
         }
         defaults.update(overrides)
         return argparse.Namespace(**defaults)
@@ -962,6 +986,35 @@ class TestCli:
         ):
             code = st.main()
         assert code == 1
+
+    def test_think_mode_rejected_when_backend_does_not_support(
+        self,
+        fixtures_dir: Path,
+        tmp_path: Path,
+        capsys: pytest.CaptureFixture[str],
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        monkeypatch.setattr(st, "check_server_health", lambda backend, base_url, timeout: None)
+        with patch(
+            "sys.argv",
+            [
+                "subtitle_translate.py",
+                "--input",
+                str(fixtures_dir / "short_normal.srt"),
+                "--output",
+                str(tmp_path / "out.srt"),
+                "--backend",
+                "llamacpp",
+                "--model",
+                "test",
+                "--think-mode",
+                "off",
+            ],
+        ):
+            code = st.main()
+        assert code == 1
+        captured = capsys.readouterr()
+        assert "does not support --think-mode" in captured.err
 
     def test_invalid_guidance_file_path(self, fixtures_dir: Path, capsys: pytest.CaptureFixture[str]) -> None:
         with patch(

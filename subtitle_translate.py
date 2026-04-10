@@ -591,6 +591,7 @@ def call_topic_summary_model(
         args.seed + 997,
         args.num_ctx,
         args.timeout_sec,
+        args.think_mode,
     )
     json_text = extract_json_text(raw)
     parsed = json.loads(json_text)
@@ -617,6 +618,7 @@ def call_ollama(
     seed: int,
     num_ctx: int,
     timeout: int,
+    think_mode: str = "backend-default",
 ) -> str:
     url = f"{base_url.rstrip('/')}/api/chat"
     body: dict[str, Any] = {
@@ -630,6 +632,8 @@ def call_ollama(
             "num_ctx": num_ctx,
         },
     }
+    if think_mode in {"on", "off"}:
+        body["think"] = think_mode == "on"
     with _http_client(timeout) as client:
         resp = client.post(url, json=body)
         resp.raise_for_status()
@@ -671,9 +675,10 @@ def call_model(
     seed: int,
     num_ctx: int,
     timeout: int,
+    think_mode: str = "backend-default",
 ) -> str:
     if backend == "ollama":
-        return call_ollama(base_url, model, messages, temperature, seed, num_ctx, timeout)
+        return call_ollama(base_url, model, messages, temperature, seed, num_ctx, timeout, think_mode=think_mode)
     else:
         return call_llamacpp(base_url, model, messages, temperature, seed, num_ctx, timeout)
 
@@ -687,17 +692,60 @@ def _call_with_backoff(
     seed: int,
     num_ctx: int,
     timeout: int,
+    think_mode: str = "backend-default",
 ) -> str:
     delays = [1, 2, 4]
     last_err: Exception | None = None
     for attempt, delay in enumerate(delays):
         try:
-            return call_model(backend, base_url, model, messages, temperature, seed, num_ctx, timeout)
+            return call_model(
+                backend,
+                base_url,
+                model,
+                messages,
+                temperature,
+                seed,
+                num_ctx,
+                timeout,
+                think_mode=think_mode,
+            )
         except (httpx.TimeoutException, httpx.HTTPStatusError, httpx.ConnectError) as e:
             last_err = e
             log.warning("Network error (attempt %d/3): %s — retrying in %ds", attempt + 1, e, delay)
             time.sleep(delay)
     raise last_err  # type: ignore[misc]
+
+
+def validate_think_mode_support(
+    backend: str,
+    base_url: str,
+    model: str,
+    think_mode: str,
+    timeout: int,
+) -> None:
+    if think_mode == "backend-default":
+        return
+    if backend != "ollama":
+        raise ValueError(f"Backend '{backend}' does not support --think-mode")
+
+    url = f"{base_url.rstrip('/')}/api/show"
+    try:
+        with _http_client(min(timeout, 15)) as client:
+            resp = client.post(url, json={"model": model})
+            resp.raise_for_status()
+            data = resp.json()
+    except Exception as e:
+        raise ValueError(f"Failed to validate think-mode support for model '{model}': {e}") from e
+
+    capabilities: list[str] = []
+    if isinstance(data, dict):
+        top = data.get("capabilities")
+        details = data.get("details", {}).get("capabilities") if isinstance(data.get("details"), dict) else None
+        for raw in (top, details):
+            if isinstance(raw, list):
+                capabilities.extend(str(v).strip().lower() for v in raw if str(v).strip())
+    if capabilities and "thinking" not in set(capabilities):
+        raise ValueError(f"Model '{model}' does not support --think-mode (missing 'thinking' capability)")
 
 
 # ---------------------------------------------------------------------------
@@ -837,6 +885,7 @@ def retry_translate_chunk(
                     seed,
                     args.num_ctx,
                     args.timeout_sec,
+                    args.think_mode,
                 )
             elif attempt == 3:
                 repair_prompt = build_repair_prompt(last_raw, expected_ids)
@@ -853,6 +902,7 @@ def retry_translate_chunk(
                     args.seed,
                     args.num_ctx,
                     args.timeout_sec,
+                    args.think_mode,
                 )
             else:
                 sub_chunks = split_chunk(chunk, next_sub_id[0])
@@ -987,6 +1037,7 @@ def _line_fallback(
                     args.seed + eid + line_attempt,
                     args.num_ctx,
                     args.timeout_sec,
+                    args.think_mode,
                 )
                 json_text = extract_json_text(raw)
                 trans = parse_model_json(json_text, [p["id"]])
@@ -1273,6 +1324,7 @@ def _make_manifest(args: argparse.Namespace, base_url: str) -> dict[str, Any]:
         "num_ctx": args.num_ctx,
         "chunk_token_budget": args.chunk_token_budget,
         "max_items_per_chunk": args.max_items_per_chunk,
+        "think_mode": args.think_mode,
         "input_file": str(Path(args.input).resolve()),
         "input_sha256": _file_sha256(args.input),
         "output_file": str(Path(args.output).resolve()),
@@ -1299,6 +1351,7 @@ def _default_work_dir_signature(args: argparse.Namespace, base_url: str) -> str:
         "topic_sample_size": topic_sample_size,
         "style_preset": style_preset,
         "line_fallback": args.line_fallback,
+        "think_mode": args.think_mode,
     }
     return hashlib.sha256(
         json.dumps(material, ensure_ascii=False, sort_keys=True).encode("utf-8")
@@ -1334,7 +1387,7 @@ def _check_resume(work_dir: Path, args: argparse.Namespace, base_url: str) -> di
     if old.get("input_sha256") != current_hash:
         print("ERROR: --resume rejected: input file has changed (SHA256 mismatch)", file=sys.stderr)
         raise SystemExit(1)
-    for key in ("backend", "model", "base_url", "num_ctx", "chunk_token_budget"):
+    for key in ("backend", "model", "base_url", "num_ctx", "chunk_token_budget", "think_mode"):
         new_val = _make_manifest(args, base_url).get(key)
         if old.get(key) != new_val:
             print(f"ERROR: --resume rejected: parameter '{key}' changed ({old.get(key)} -> {new_val})", file=sys.stderr)
@@ -1401,6 +1454,12 @@ def main() -> int:
     parser.add_argument("--ollama-url", default="http://localhost:11434", help="Ollama base URL")
     parser.add_argument("--llamacpp-url", default="http://localhost:8080", help="llama.cpp base URL")
     parser.add_argument("--line-fallback", action="store_true", help="Fall back to per-line translation")
+    parser.add_argument(
+        "--think-mode",
+        choices=["backend-default", "on", "off"],
+        default="backend-default",
+        help="Control backend think/reasoning mode when supported",
+    )
     parser.add_argument(
         "--style-preset",
         choices=["accurate", "literal", "natural", "expressive"],
@@ -1483,6 +1542,13 @@ def main() -> int:
     check_server_health(args.backend, base_url, args.timeout_sec)
     _print_stage_progress("server_health", 1, 1, "ok")
     log.info("Server health OK: %s (%s)", base_url, args.backend)
+    if args.think_mode != "backend-default":
+        try:
+            validate_think_mode_support(args.backend, base_url, args.model, args.think_mode, args.timeout_sec)
+        except ValueError as e:
+            print(f"ERROR: {e}", file=sys.stderr)
+            return 1
+        log.info("Think mode enabled: %s", args.think_mode)
 
     # Budget validation
     sys_prompt_tokens = estimate_tokens(build_system_prompt())
