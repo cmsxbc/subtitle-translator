@@ -519,6 +519,21 @@ class TestTopicSummaryModes:
         out = st.safe_generate_topic_summary(guidance, items, "auto", "zh-CN", boom)
         assert out is None
 
+    def test_topic_mode_full_logs_batch_progress(self, fixtures_dir: Path, caplog: pytest.LogCaptureFixture) -> None:
+        items = st.normalize_srt_items(st.parse_srt(str(fixtures_dir / "short_normal.srt")))
+        guidance = st.GuidanceConfig("accurate", "", "full", "", 2, None)
+
+        def fake_call(payload: list[dict[str, str]], source_lang: str, target_lang: str) -> str:
+            return f"batch-{len(payload)}"
+
+        caplog.set_level("INFO")
+        out = st.generate_topic_summary(guidance, items, "auto", "zh-CN", call_fn=fake_call)
+        assert out == "batch-2 batch-2 batch-1"
+        logs = "\n".join(record.getMessage() for record in caplog.records)
+        assert "[stage topic_summary] progress 1/3" in logs
+        assert "[stage topic_summary] progress 2/3" in logs
+        assert "[stage topic_summary] progress 3/3" in logs
+
 
 class TestTopicSummaryModelCall:
     def _args(self, **overrides: object) -> object:
@@ -1061,6 +1076,66 @@ class TestCli:
         assert data["topic_mode"] == "sampled"
         assert data["topic_notes"] == "This is a product keynote"
         assert data["topic_auto_summary"] == "Auto summary context"
+
+    def test_default_work_dir_is_input_and_param_hash_scoped(
+        self,
+        fixtures_dir: Path,
+        tmp_path: Path,
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        out_path = tmp_path / "out.srt"
+        inp = fixtures_dir / "short_normal.srt"
+
+        monkeypatch.setattr(st, "check_server_health", lambda backend, base_url, timeout: None)
+        monkeypatch.setattr(st, "safe_generate_topic_summary", lambda *args, **kwargs: None)
+
+        def fake_retry_translate_chunk(
+            chunk: st.ChunkTask,
+            args: object,
+            base_url: str,
+            term_memory: dict[str, str],
+            work_dir: Path,
+            next_sub_id: list[int],
+            guidance: st.GuidanceConfig,
+        ) -> st.ChunkResult:
+            translations = {int(p["id"]): f"T-{p['id']}" for p in chunk.payload}
+            return st.ChunkResult(
+                chunk_id=chunk.chunk_id,
+                translations=translations,
+                attempts_used=1,
+                status="ok",
+            )
+
+        monkeypatch.setattr(st, "retry_translate_chunk", fake_retry_translate_chunk)
+        monkeypatch.chdir(tmp_path)
+
+        with patch(
+            "sys.argv",
+            [
+                "subtitle_translate.py",
+                "--input",
+                str(inp),
+                "--output",
+                str(out_path),
+                "--backend",
+                "ollama",
+                "--model",
+                "test",
+                "--topic-mode",
+                "sampled",
+                "--topic-sample-size",
+                "50",
+            ],
+        ):
+            code = st.main()
+
+        assert code == 0
+        manifest_files = list(tmp_path.glob(".subtitle_translate_work/**/run_manifest.json"))
+        assert len(manifest_files) == 1
+        work_dir = manifest_files[0].parent
+        assert "short_normal.srt" in str(work_dir)
+        assert len(work_dir.name) == 12
+        int(work_dir.name, 16)
 
     def test_main_writes_guidance_artifact_when_no_translatable_entries(
         self,

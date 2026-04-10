@@ -515,6 +515,11 @@ def generate_topic_summary(
     if guidance.topic_mode == "sampled":
         sample_size = max(1, guidance.topic_sample_size)
         payload = [{"id": str(item.idx), "text": item.text} for item in translatable[:sample_size]]
+        log.info(
+            "[stage topic_summary] mode=sampled sample_size=%d total_candidates=%d progress 1/1",
+            sample_size,
+            len(translatable),
+        )
         result = call_fn(payload, source_lang, target_lang)
         if result is None:
             return None
@@ -524,8 +529,16 @@ def generate_topic_summary(
     if guidance.topic_mode == "full":
         batch_size = max(1, guidance.topic_sample_size)
         summaries: list[str] = []
-        for start in range(0, len(translatable), batch_size):
+        total_batches = math.ceil(len(translatable) / batch_size)
+        for batch_index, start in enumerate(range(0, len(translatable), batch_size), 1):
             payload = [{"id": str(item.idx), "text": item.text} for item in translatable[start : start + batch_size]]
+            log.info(
+                "[stage topic_summary] progress %d/%d (%d%%) items=%d mode=full",
+                batch_index,
+                total_batches,
+                int(batch_index / total_batches * 100),
+                len(payload),
+            )
             try:
                 piece = call_fn(payload, source_lang, target_lang)
             except Exception as e:
@@ -1230,6 +1243,14 @@ def print_progress(current_chunk: int, total_chunks: int, status: str, extra: st
     print(msg, file=sys.stderr)
 
 
+def _print_stage_progress(stage: str, current: int, total: int, extra: str = "") -> None:
+    pct = int(current / total * 100) if total else 0
+    msg = f"[stage {stage}] progress {current}/{total} ({pct}%)"
+    if extra:
+        msg += f" | {extra}"
+    print(msg, file=sys.stderr)
+
+
 # ---------------------------------------------------------------------------
 # Manifest & resume
 # ---------------------------------------------------------------------------
@@ -1257,6 +1278,51 @@ def _make_manifest(args: argparse.Namespace, base_url: str) -> dict[str, Any]:
         "output_file": str(Path(args.output).resolve()),
         "started_at": time.strftime("%Y-%m-%dT%H:%M:%S%z"),
     }
+
+
+def _default_work_dir_signature(args: argparse.Namespace, base_url: str) -> str:
+    style_preset = getattr(args, "style_preset", "accurate")
+    topic_mode = getattr(args, "topic_mode", "off")
+    topic_sample_size = getattr(args, "topic_sample_size", 80)
+    material = {
+        "backend": args.backend,
+        "model": args.model,
+        "base_url": base_url,
+        "source_lang": args.source_lang,
+        "target_lang": args.target_lang,
+        "num_ctx": args.num_ctx,
+        "chunk_token_budget": args.chunk_token_budget,
+        "max_items_per_chunk": args.max_items_per_chunk,
+        "temperature": args.temperature,
+        "seed": args.seed,
+        "topic_mode": topic_mode,
+        "topic_sample_size": topic_sample_size,
+        "style_preset": style_preset,
+        "line_fallback": args.line_fallback,
+    }
+    return hashlib.sha256(
+        json.dumps(material, ensure_ascii=False, sort_keys=True).encode("utf-8")
+    ).hexdigest()[:12]
+
+
+def _sanitize_path_fragment(path_str: str) -> str:
+    cleaned = re.sub(r"[^A-Za-z0-9._-]+", "_", path_str.strip())
+    cleaned = cleaned.strip("._")
+    return cleaned or "input"
+
+
+def _resolve_work_dir(args: argparse.Namespace, base_url: str) -> Path:
+    raw = str(args.work_dir)
+    if raw != ".subtitle_translate_work":
+        return Path(raw)
+
+    input_path = Path(args.input).resolve()
+    try:
+        input_fragment = _sanitize_path_fragment(str(input_path.relative_to(Path.cwd())))
+    except ValueError:
+        input_fragment = _sanitize_path_fragment(input_path.name)
+    signature = _default_work_dir_signature(args, base_url)
+    return Path(raw) / input_fragment / signature
 
 
 def _check_resume(work_dir: Path, args: argparse.Namespace, base_url: str) -> dict[str, Any] | None:
@@ -1378,6 +1444,7 @@ def main() -> int:
         return 1
     log.debug("Guidance resolved: style_preset=%s topic_mode=%s", guidance.style_preset, guidance.topic_mode)
 
+    _print_stage_progress("parse_input", 0, 1, f"input={args.input}")
     # Parse input
     if not Path(args.input).exists():
         print(f"ERROR: Input file not found: {args.input}", file=sys.stderr)
@@ -1390,6 +1457,12 @@ def main() -> int:
     except Exception as e:
         print(f"ERROR: Failed to parse SRT: {e}", file=sys.stderr)
         return 1
+    _print_stage_progress(
+        "parse_input",
+        1,
+        1,
+        f"entries={len(items)} translatable={sum(1 for i in items if not i.is_markup)}",
+    )
 
     log.info("Parsed %d subtitle entries (%d translatable)", len(items), sum(1 for i in items if not i.is_markup))
 
@@ -1406,7 +1479,9 @@ def main() -> int:
 
     # Resolve URL and check health
     base_url = _resolve_base_url(args)
+    _print_stage_progress("server_health", 0, 1, f"backend={args.backend} url={base_url}")
     check_server_health(args.backend, base_url, args.timeout_sec)
+    _print_stage_progress("server_health", 1, 1, "ok")
     log.info("Server health OK: %s (%s)", base_url, args.backend)
 
     # Budget validation
@@ -1422,8 +1497,9 @@ def main() -> int:
         return 1
 
     # Work directory & resume
-    work_dir = Path(args.work_dir)
+    work_dir = _resolve_work_dir(args, base_url)
     work_dir.mkdir(parents=True, exist_ok=True)
+    log.info("Using work_dir: %s", work_dir)
     completed_chunks: dict[int, dict[int, str]] = {}
 
     if args.resume:
@@ -1438,10 +1514,18 @@ def main() -> int:
     (work_dir / "run_manifest.json").write_text(json.dumps(manifest, ensure_ascii=False, indent=2), encoding="utf-8")
 
     # Plan chunks
+    _print_stage_progress("plan_chunks", 0, 1, f"token_budget={actual_budget}")
     chunks = plan_chunks(items, actual_budget, args.max_items_per_chunk)
+    _print_stage_progress("plan_chunks", 1, 1, f"chunks={len(chunks)}")
     log.info("Planned %d chunks (budget=%d tokens/chunk)", len(chunks), actual_budget)
 
     # Guidance: optional automatic topic summary + token-aware truncation
+    _print_stage_progress(
+        "topic_summary",
+        0,
+        1,
+        f"mode={guidance.topic_mode} sample_size={guidance.topic_sample_size}",
+    )
     guidance.topic_auto_summary = safe_generate_topic_summary(
         guidance,
         items,
@@ -1452,6 +1536,12 @@ def main() -> int:
         ),
     )
     guidance = truncate_guidance_for_budget(guidance, args.num_ctx)
+    _print_stage_progress(
+        "topic_summary",
+        1,
+        1,
+        f"generated={'yes' if guidance.topic_auto_summary else 'no'}",
+    )
     (work_dir / "topic_guidance.json").write_text(
         json.dumps(
             {
@@ -1514,22 +1604,34 @@ def main() -> int:
             stats["ok"] += 1
             if result.attempts_used > 1:
                 stats["retried"] += 1
-            print_progress(chunk.chunk_id + 1, len(chunks), "ok", f"attempt {result.attempts_used}, {t_elapsed:.1f}s")
+            print_progress(
+                chunk.chunk_id + 1,
+                len(chunks),
+                "ok",
+                f"attempt {result.attempts_used}, {t_elapsed:.1f}s | stage=translate",
+            )
 
             source_map = {int(p["id"]): p["text"] for p in chunk.payload}
             term_memory = update_term_memory(source_map, result.translations, term_memory)
             term_memory_path.write_text(json.dumps(term_memory, ensure_ascii=False, indent=2), encoding="utf-8")
         else:
             stats["failed"] += 1
-            print_progress(chunk.chunk_id + 1, len(chunks), "FAILED", f"after {result.attempts_used} attempts")
+            print_progress(
+                chunk.chunk_id + 1,
+                len(chunks),
+                "FAILED",
+                f"after {result.attempts_used} attempts | stage=translate",
+            )
 
     # Assembly
+    _print_stage_progress("finalize_output", 0, 2, "assemble")
     srt_text = assemble_srt(items, all_translations, args.bilingual)
 
     preview_path = work_dir / "final_output_preview.srt"
     preview_path.write_text(srt_text, encoding="utf-8")
 
     # Final integrity check
+    _print_stage_progress("finalize_output", 1, 2, "integrity_check")
     try:
         out_items = parse_srt(str(preview_path))
         out_items = normalize_srt_items(out_items)
@@ -1539,6 +1641,7 @@ def main() -> int:
         return 2
 
     Path(args.output).write_text(srt_text, encoding="utf-8")
+    _print_stage_progress("finalize_output", 2, 2, f"written={args.output}")
 
     total_time = time.monotonic() - t_start
     print(
